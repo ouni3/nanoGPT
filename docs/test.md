@@ -1,0 +1,1 @@
+python sample.py --out_dir=out-chinese-char --start="美猴王与众猴" --num_samples=5 --max_new_tokens=200

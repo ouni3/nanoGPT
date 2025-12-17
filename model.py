@@ -50,28 +50,62 @@ class CausalSelfAttention(nn.Module):
                                         .view(1, 1, config.block_size, config.block_size))
 
     def forward(self, x):
-        B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
+        # B: 批量大小 (Batch size)
+        # T: 序列长度 (Sequence length)
+        # C: 嵌入维度 (Embedding dimension, n_embd)
+        B, T, C = x.size()
 
-        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
+        # 计算 Query(Q), Key(K), Value(V)
+        # c_attn 是一个线性层，将输入 x 映射到 3*n_embd 的维度，然后切分成 q, k, v
+        # 这就是 "Self-Attention" 的 "Self" 所在：Q, K, V 都来自同一个输入 x
         q, k, v  = self.c_attn(x).split(self.n_embd, dim=2)
+
+        # Multi-Head Attention (多头注意力) 的实现
+        # 将 embedding 维度 C 拆分为 n_head 个头，每个头的维度是 hs = C // n_head
+        # 变换形状: (B, T, C) -> (B, T, n_head, hs) -> (B, n_head, T, hs)
+        # 这样可以将 batch 和 head 维度合并处理，实现并行计算
         k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
 
-        # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
+        # 因果自注意力 (Causal Self-Attention)
+        # 目标: 计算 Attention(Q, K, V) = softmax(QK^T / sqrt(d_k)) * V
         if self.flash:
-            # efficient attention using Flash Attention CUDA kernels
+            # 如果支持 Flash Attention (PyTorch 2.0+)，直接调用优化的 CUDA kernel
+            # 它在内部自动处理了 Scale, Mask 和 Softmax，速度更快，显存更省
             y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=self.dropout if self.training else 0, is_causal=True)
         else:
-            # manual implementation of attention
-            att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-            att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
-            att = F.softmax(att, dim=-1)
-            att = self.attn_dropout(att)
-            y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
-        y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
+            # 手动实现 Attention 机制
+            
+            # 1. 矩阵乘法 (QK^T): 计算 query 和 key 的相似度
+            # q: (B, nh, T, hs), k^T: (B, nh, hs, T) -> att: (B, nh, T, T)
+            # 得到的 att 矩阵中，att[b, h, i, j] 表示第 i 个 token 对第 j 个 token 的关注程度
+            att = (q @ k.transpose(-2, -1))
 
-        # output projection
+            # 2. 缩放 (Scale): 除以 sqrt(d_k)
+            # 作用: 防止点积结果过大导致 Softmax 进入饱和区（梯度消失）
+            att = att * (1.0 / math.sqrt(k.size(-1)))
+
+            # 3. 掩码 (Mask): 也就是 "Causal" 的含义
+            # 作用: 确保模型在预测第 i 个 token 时，只能看到 i 之前的 token，不能看到未来的 token
+            # 将右上三角（未来信息）的位置填为负无穷 (-inf)，这样 Softmax 后概率为 0
+            att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
+
+            # 4. 归一化 (Softmax): 将相似度转换为概率分布
+            att = F.softmax(att, dim=-1)
+
+            # 5. Dropout: 随机丢弃一些注意力权重，防止过拟合
+            att = self.attn_dropout(att)
+
+            # 6. 加权求和 (Attention * V): 根据注意力权重聚合 Value
+            # att: (B, nh, T, T), v: (B, nh, T, hs) -> y: (B, nh, T, hs)
+            y = att @ v
+
+        # 将多头的输出拼接回来
+        # (B, nh, T, hs) -> (B, T, nh, hs) -> (B, T, C)
+        y = y.transpose(1, 2).contiguous().view(B, T, C)
+
+        # 输出投影层
         y = self.resid_dropout(self.c_proj(y))
         return y
 
